@@ -320,6 +320,7 @@ async fn resumable_upload_attempts_preserve_auth_error() -> Result {
 async fn query_resumable_upload_rejects_invalid_url() -> Result {
     let _env = scoped_env::ScopedEnv::remove("GOOGLE_CLOUD_UNIVERSE_DOMAIN");
     let mut mock = crate::storage::client::tests::MockCredentials::new();
+    mock.expect_requires_transport_security().returning(|| true);
     mock.expect_universe_domain()
         .returning(|| Some("my-universe.com".to_string()));
     // Request validation happens before fetching credentials.
@@ -460,6 +461,7 @@ async fn test_client_for_universe(
 ) -> Arc<StorageInner> {
     let mut mock = crate::storage::client::tests::MockCredentials::new();
     let ud = universe_domain.map(str::to_string);
+    mock.expect_requires_transport_security().returning(|| true);
     mock.expect_universe_domain().returning(move || ud.clone());
     let mut builder = crate::storage::client::ClientBuilder::new()
         .with_credentials(google_cloud_auth::credentials::Credentials::from(mock));

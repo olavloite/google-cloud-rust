@@ -1103,6 +1103,7 @@ pub(crate) mod tests {
     fn mock_credentials(universe_domain: Option<&str>, fail_headers: bool) -> Credentials {
         let mut mock = MockCredentials::new();
         let ud = universe_domain.map(str::to_string);
+        mock.expect_requires_transport_security().returning(|| true);
         mock.expect_universe_domain().returning(move || ud.clone());
         mock.expect_headers().returning(move |_| {
             if fail_headers {
@@ -1403,6 +1404,7 @@ pub(crate) mod tests {
                 google_cloud_gax::error::CredentialsError,
             >;
             async fn universe_domain(&self) -> Option<String>;
+            fn requires_transport_security(&self) -> bool;
         }
     }
 
