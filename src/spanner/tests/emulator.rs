@@ -19,12 +19,13 @@
 //! process-wide environment mutations never race with parallel `--lib` unit tests.
 
 use gaxi::grpc::tonic::Response;
+use google_cloud_auth::credentials::anonymous::Builder as Anonymous;
 use google_cloud_auth::credentials::{
     CacheableResource, Credentials, CredentialsProvider, EntityTag,
 };
 use google_cloud_auth::errors::CredentialsError;
-use google_cloud_spanner::client::{Spanner, SpannerBuilderExt};
-use google_cloud_spanner::omni::TlsConfig;
+use google_cloud_spanner::client::{DatabaseAdmin, InstanceAdmin, Spanner, SpannerBuilderExt};
+use google_cloud_spanner::omni::{InstanceType, TlsConfig};
 use google_cloud_test_macros::tokio_test_no_panics;
 use http::{Extensions, HeaderMap, HeaderValue};
 use scoped_env::ScopedEnv;
@@ -220,6 +221,120 @@ async fn emulator_overrides_omni_tls() -> anyhow::Result<()> {
         .database_client("projects/p/instances/i/databases/d")
         .build()
         .await?;
+
+    Ok(())
+}
+
+#[tokio_test_no_panics]
+#[serial]
+async fn plaintext_endpoint_rejects_explicit_credentials_across_spanner_and_admins()
+-> anyhow::Result<()> {
+    let _emulator_host = ScopedEnv::remove("SPANNER_EMULATOR_HOST");
+    let _universe_domain = ScopedEnv::remove("GOOGLE_CLOUD_UNIVERSE_DOMAIN");
+    let _num_channels = ScopedEnv::remove("SPANNER_NUM_CHANNELS");
+    let _dynamic_pool = ScopedEnv::remove("SPANNER_ENABLE_DYNAMIC_CHANNEL_POOL");
+
+    // 1. Spanner::builder() rejects non-anonymous credentials on plaintext endpoints (Cloud & Omni).
+    for instance_type in [InstanceType::Cloud, InstanceType::Omni] {
+        let error = Spanner::builder()
+            .with_endpoint("http://127.0.0.1:9010")
+            .with_instance_type(instance_type)
+            .with_credentials(Credentials::from(LeakTokenCredentials))
+            .build()
+            .await
+            .expect_err("plaintext Spanner endpoint must reject credentials requiring TLS");
+        assert!(
+            error.is_transport(),
+            "expected transport error for {instance_type:?}, got {error:?}"
+        );
+    }
+
+    // 2. Spanner::builder() on plaintext still succeeds with omitted or explicit anonymous credentials.
+    let _default_anonymous = Spanner::builder()
+        .with_endpoint("http://127.0.0.1:1")
+        .build()
+        .await?;
+    let _explicit_anonymous = Spanner::builder()
+        .with_endpoint("http://127.0.0.1:1")
+        .with_credentials(Anonymous::new().build())
+        .build()
+        .await?;
+
+    // 3. Chaining .with_endpoint("http://...") onto an HTTPS Spanner client's admin builders fails fast.
+    let https_spanner = Spanner::builder()
+        .with_endpoint("https://spanner.googleapis.com")
+        .with_credentials(Credentials::from(LeakTokenCredentials))
+        .build()
+        .await?;
+    let database_admin_error = https_spanner
+        .database_admin_builder()
+        .with_endpoint("http://127.0.0.1:9020")
+        .build()
+        .await
+        .expect_err("plaintext DatabaseAdmin builder must reject credentials requiring TLS");
+    assert!(
+        database_admin_error.is_transport(),
+        "expected transport error, got {database_admin_error:?}"
+    );
+    let instance_admin_error = https_spanner
+        .instance_admin_builder()
+        .with_endpoint("http://127.0.0.1:9020")
+        .build()
+        .await
+        .expect_err("plaintext InstanceAdmin builder must reject credentials requiring TLS");
+    assert!(
+        instance_admin_error.is_transport(),
+        "expected transport error, got {instance_admin_error:?}"
+    );
+
+    // 4. Standalone re-exported DatabaseAdmin and InstanceAdmin reject plaintext + credentials.
+    let standalone_database_error = DatabaseAdmin::builder()
+        .with_endpoint("http://127.0.0.1:9020")
+        .with_credentials(Credentials::from(LeakTokenCredentials))
+        .build()
+        .await
+        .expect_err("standalone plaintext DatabaseAdmin must reject credentials requiring TLS");
+    assert!(
+        standalone_database_error.is_transport(),
+        "expected transport error, got {standalone_database_error:?}"
+    );
+    let standalone_instance_error = InstanceAdmin::builder()
+        .with_endpoint("http://127.0.0.1:9020")
+        .with_credentials(Credentials::from(LeakTokenCredentials))
+        .build()
+        .await
+        .expect_err("standalone plaintext InstanceAdmin must reject credentials requiring TLS");
+    assert!(
+        standalone_instance_error.is_transport(),
+        "expected transport error, got {standalone_instance_error:?}"
+    );
+
+    // 5. Chaining .with_credentials(real) after emulator admin builders also fails fast.
+    let _emulator_host = ScopedEnv::set("SPANNER_EMULATOR_HOST", "127.0.0.1:9010");
+    let emulator_spanner = Spanner::builder()
+        .with_credentials(Credentials::from(LeakTokenCredentials))
+        .build()
+        .await?;
+    let emulator_database_admin_error = emulator_spanner
+        .database_admin_builder()
+        .with_credentials(Credentials::from(LeakTokenCredentials))
+        .build()
+        .await
+        .expect_err("overriding emulator DatabaseAdmin with real credentials must fail fast");
+    assert!(
+        emulator_database_admin_error.is_transport(),
+        "expected transport error, got {emulator_database_admin_error:?}"
+    );
+    let emulator_instance_admin_error = emulator_spanner
+        .instance_admin_builder()
+        .with_credentials(Credentials::from(LeakTokenCredentials))
+        .build()
+        .await
+        .expect_err("overriding emulator InstanceAdmin with real credentials must fail fast");
+    assert!(
+        emulator_instance_admin_error.is_transport(),
+        "expected transport error, got {emulator_instance_admin_error:?}"
+    );
 
     Ok(())
 }
