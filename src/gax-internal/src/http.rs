@@ -28,6 +28,7 @@ use crate::as_inner::as_inner;
 use crate::attempt_info::AttemptInfo;
 use crate::headers::{X_GOOG_API_CLIENT, X_GOOG_USER_PROJECT, sanitize_custom_headers};
 use crate::observability::{HttpResultExt, RequestRecorder, create_http_attempt_span};
+use crate::transport_security::TransportSecurity;
 use crate::universe_domain::DEFAULT_UNIVERSE_DOMAIN;
 use ::reqwest::Url;
 use google_cloud_api::model::HttpBody;
@@ -84,6 +85,14 @@ impl ReqwestClient {
         default_endpoint: &str,
     ) -> ClientBuilderResult<Self> {
         let cred = Self::make_credentials(&config).await?;
+        let transport_security = TransportSecurity::from_credentials(&cred);
+        // Fail fast before resolving universe domain (which may query MDS) if
+        // the target endpoint is non-HTTPS and the credentials require
+        // transport security.
+        let endpoint_to_check = config.endpoint.as_deref().unwrap_or(default_endpoint);
+        if let Ok(parsed) = Url::parse(endpoint_to_check) {
+            transport_security.validate_scheme(Some(parsed.scheme()))?;
+        }
         let mut builder = ::reqwest::Client::builder();
         // Force http1 as http2 with not currently supported.
         // TODO(#4298): Remove after adding HTTP2 support.
@@ -117,6 +126,7 @@ impl ReqwestClient {
         let tracing_enabled = crate::options::tracing_enabled(&config);
         let endpoint = config.endpoint.as_deref().unwrap_or(&service_endpoint);
         let url = Url::parse(endpoint).map_err(BuilderError::transport)?;
+        transport_security.validate_scheme(Some(url.scheme()))?;
         Ok(Self {
             inner,
             cred,
@@ -799,6 +809,7 @@ mod tests {
         impl CredentialsProvider for Credentials {
             async fn headers(&self, extensions: Extensions) -> AuthResult<CacheableResource<HeaderMap>>;
             async fn universe_domain(&self) -> Option<String>;
+            fn requires_transport_security(&self) -> bool;
         }
     }
 
@@ -1034,10 +1045,10 @@ mod tests {
 
     #[tokio::test]
     #[test_case(None, "test.my-custom-universe.com"; "default")]
-    #[test_case(Some("http://www.my-custom-universe.com"), "test.my-custom-universe.com"; "global")]
-    #[test_case(Some("http://private.my-custom-universe.com"), "test.my-custom-universe.com"; "VPC-SC private")]
-    #[test_case(Some("http://restricted.my-custom-universe.com"), "test.my-custom-universe.com"; "VPC-SC restricted")]
-    #[test_case(Some("http://test-my-private-ep.p.my-custom-universe.com"), "test.my-custom-universe.com"; "PSC custom endpoint")]
+    #[test_case(Some("https://www.my-custom-universe.com"), "test.my-custom-universe.com"; "global")]
+    #[test_case(Some("https://private.my-custom-universe.com"), "test.my-custom-universe.com"; "VPC-SC private")]
+    #[test_case(Some("https://restricted.my-custom-universe.com"), "test.my-custom-universe.com"; "VPC-SC restricted")]
+    #[test_case(Some("https://test-my-private-ep.p.my-custom-universe.com"), "test.my-custom-universe.com"; "PSC custom endpoint")]
     #[test_case(Some("https://us-central1-test.my-custom-universe.com"), "us-central1-test.my-custom-universe.com"; "locational endpoint")]
     #[test_case(Some("https://test.us-central1.rep.my-custom-universe.com"), "test.us-central1.rep.my-custom-universe.com"; "regional endpoint")]
     #[serial]
@@ -1052,6 +1063,7 @@ mod tests {
         config.endpoint = endpoint_override.map(String::from);
 
         let mut cred = MockCredentials::new();
+        cred.expect_requires_transport_security().returning(|| true);
         cred.expect_universe_domain()
             .returning(move || Some(universe_domain.to_string()));
         config.cred = Some(cred.into());
@@ -1068,6 +1080,7 @@ mod tests {
         let mut config = ClientConfig::default();
         config.universe_domain = Some("custom.com".to_string());
         let mut cred = MockCredentials::new();
+        cred.expect_requires_transport_security().returning(|| true);
         cred.expect_universe_domain()
             .returning(|| Some("googleapis.com".to_string()));
         config.cred = Some(cred.into());
@@ -1382,6 +1395,9 @@ mod tests {
         use google_cloud_auth::credentials::EntityTag;
 
         let mut cred = MockCredentials::new();
+        // Explicitly allow plaintext against the local httptest server used to verify redirect stripping.
+        cred.expect_requires_transport_security()
+            .returning(|| false);
         cred.expect_universe_domain().returning(|| None);
         cred.expect_headers().returning(|_| {
             let mut headers = HeaderMap::new();
@@ -1530,6 +1546,57 @@ mod tests {
             response.headers().get("location"),
             Some(&HeaderValue::from_str(&trap_url)?)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[test_case("http://localhost:9020"; "http scheme")]
+    #[test_case("HTTP://localhost:9020"; "uppercase http scheme")]
+    async fn reqwest_client_rejects_credentials_requiring_transport_security_on_plaintext(
+        plaintext_endpoint: &str,
+    ) {
+        let mut config = ClientConfig::default();
+        config.endpoint = Some(plaintext_endpoint.to_string());
+        config.cred = Some(
+            google_cloud_auth::credentials::api_key_credentials::Builder::new("test-key").build(),
+        );
+
+        let error = ReqwestClient::new(config, "https://spanner.googleapis.com")
+            .await
+            .expect_err("plaintext endpoint must reject credentials requiring transport security");
+        assert!(
+            error.is_transport(),
+            "expected transport error for plaintext endpoint `{plaintext_endpoint}`: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reqwest_client_rejects_mds_credentials_on_plaintext_without_mds_lookup() -> TestResult
+    {
+        let mut config = ClientConfig::default();
+        config.endpoint = Some("http://localhost:9020".to_string());
+        config.cred = Some(google_cloud_auth::credentials::mds::Builder::default().build()?);
+
+        let error = ReqwestClient::new(config, "https://spanner.googleapis.com")
+            .await
+            .expect_err("plaintext endpoint must reject MDS credentials before MDS lookup");
+        assert!(
+            error.is_transport(),
+            "expected fail-fast transport error before MDS lookup: {error:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reqwest_client_allows_credentials_requiring_transport_security_on_https() -> TestResult
+    {
+        let mut config = ClientConfig::default();
+        config.endpoint = Some("https://spanner.googleapis.com".to_string());
+        config.cred = Some(
+            google_cloud_auth::credentials::api_key_credentials::Builder::new("test-key").build(),
+        );
+
+        let _client = ReqwestClient::new(config, "https://spanner.googleapis.com").await?;
         Ok(())
     }
 }

@@ -16,7 +16,7 @@ mod mock_credentials;
 
 #[cfg(all(test, feature = "_internal-http-client"))]
 mod tests {
-    use super::mock_credentials::{MockCredentials, mock_credentials};
+    use super::mock_credentials::{mock_credentials, plaintext_mock_credentials};
     use google_cloud_auth::credentials::Credentials;
     use google_cloud_auth::errors::CredentialsError;
     use google_cloud_gax::backoff_policy::BackoffPolicy;
@@ -57,7 +57,7 @@ mod tests {
     async fn auth_error_retryable() -> anyhow::Result<()> {
         let (endpoint, _server) = echo_server::start().await?;
         let retry_count = 3;
-        let mut mock = MockCredentials::new();
+        let mut mock = plaintext_mock_credentials();
         mock.expect_headers()
             .times(retry_count..)
             .returning(|_extensions| Err(CredentialsError::from_msg(true, "mock retryable error")));
@@ -94,7 +94,7 @@ mod tests {
             "mock non-retryable error",
         ));
         let (endpoint, _server) = echo_server::start().await?;
-        let mut mock = MockCredentials::new();
+        let mut mock = plaintext_mock_credentials();
         mock.expect_headers()
             .times(1)
             .returning(move |_extensions| headers_response.clone());

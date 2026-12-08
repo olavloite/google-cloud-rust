@@ -16,7 +16,7 @@ mod mock_credentials;
 
 #[cfg(all(test, feature = "_internal-grpc-client"))]
 mod tests {
-    use super::mock_credentials::{MockCredentials, mock_credentials};
+    use super::mock_credentials::{mock_credentials, plaintext_mock_credentials};
     use google_cloud_auth::credentials::{CacheableResource, Credentials, EntityTag};
     use google_cloud_gax::Result;
     use google_cloud_gax::options::RequestOptions;
@@ -70,7 +70,7 @@ mod tests {
     async fn user_project_strips_credential_quota_project() -> anyhow::Result<()> {
         let (endpoint, _server) = start_echo_server().await?;
 
-        let mut mock = MockCredentials::new();
+        let mut mock = plaintext_mock_credentials();
         mock.expect_headers().returning(|_exts| {
             let mut map = HeaderMap::new();
             map.insert(

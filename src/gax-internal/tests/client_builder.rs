@@ -19,7 +19,7 @@ mod tests {
 
     #[cfg(feature = "_internal-grpc-client")]
     mod grpc {
-        use google_cloud_auth::credentials::Credentials;
+        use google_cloud_auth::credentials::{Credentials, anonymous::Builder as Anonymous};
         use google_cloud_gax::client_builder::{
             Result as ClientBuilderResult,
             internal::{ClientFactory, new_builder},
@@ -31,6 +31,7 @@ mod tests {
             let (endpoint, _server) = grpc_server::start_echo_server().await?;
             let _client = FakeClient::builder()
                 .with_endpoint(endpoint)
+                .with_credentials(Anonymous::new().build())
                 .build()
                 .await?;
             Ok(())
@@ -73,7 +74,7 @@ mod tests {
 
     #[cfg(feature = "_internal-http-client")]
     mod http {
-        use google_cloud_auth::credentials::Credentials;
+        use google_cloud_auth::credentials::{Credentials, anonymous::Builder as Anonymous};
         use google_cloud_gax::client_builder::{
             Result as ClientBuilderResult,
             internal::{ClientFactory, new_builder},
@@ -85,6 +86,7 @@ mod tests {
             let (endpoint, _server) = echo_server::start().await?;
             let _client = FakeClient::builder()
                 .with_endpoint(endpoint)
+                .with_credentials(Anonymous::new().build())
                 .build()
                 .await?;
             Ok(())

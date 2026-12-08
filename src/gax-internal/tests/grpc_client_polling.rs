@@ -71,6 +71,7 @@ mod tests {
     async fn client_config_polling_policies() -> TestResult {
         let (endpoint, _server) = start_echo_server().await?;
         let client = builder(endpoint)
+            .with_credentials(test_credentials())
             .with_polling_error_policy(TestErrorPolicy {
                 _name: "client-polling-error".to_string(),
             })

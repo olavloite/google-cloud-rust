@@ -26,6 +26,7 @@ mod transport_policies;
 pub use grpc_rust::{GrpcRustClient, GrpcRustStreaming};
 
 use crate::attempt_interceptor::AttemptInterceptor;
+use crate::transport_security::TransportSecurity;
 use crate::universe_domain::DEFAULT_UNIVERSE_DOMAIN;
 use ::tonic::client::Grpc;
 use ::tonic::metadata::MetadataMap;
@@ -102,6 +103,14 @@ impl Client {
         instrumentation: Option<&'static crate::options::InstrumentationClientInfo>,
     ) -> ClientBuilderResult<Self> {
         let credentials = make_credentials(&config)?;
+        let transport_security = TransportSecurity::from_credentials(&credentials);
+        // Fail fast before resolving universe domain (which may query MDS) if
+        // the target endpoint is non-HTTPS and the credentials require
+        // transport security.
+        let endpoint_to_check = config.endpoint.as_deref().unwrap_or(default_endpoint);
+        if let Ok(uri) = endpoint_to_check.parse::<http::Uri>() {
+            transport_security.validate_scheme(uri.scheme_str())?;
+        }
         let tracing_enabled = crate::options::tracing_enabled(&config);
         let universe_domain =
             crate::universe_domain::resolve(config.universe_domain.as_deref(), &credentials)
@@ -113,6 +122,7 @@ impl Client {
             tracing_enabled,
             &universe_domain,
             instrumentation,
+            transport_security,
         )
         .await?;
 
@@ -611,6 +621,7 @@ impl Client {
         tracing_enabled: bool,
         universe_domain: &str,
         instrumentation: Option<&'static crate::options::InstrumentationClientInfo>,
+        transport_security: TransportSecurity,
     ) -> ClientBuilderResult<(InnerClient, Option<TracingAttributes>)> {
         use ::tonic::transport::{Channel, channel::Change};
         let endpoint = Self::make_endpoint(
@@ -622,6 +633,7 @@ impl Client {
                 .extensions
                 .get::<::tonic::transport::ClientTlsConfig>()
                 .cloned(),
+            transport_security,
         )
         .await?;
         let (channel, tx) = Channel::balance_channel(
@@ -668,6 +680,7 @@ impl Client {
         universe_domain: &str,
         grpc_max_header_list_size: Option<u32>,
         tls_config: Option<::tonic::transport::ClientTlsConfig>,
+        transport_security: TransportSecurity,
     ) -> ClientBuilderResult<::tonic::transport::Endpoint> {
         use ::tonic::transport::{ClientTlsConfig, Endpoint};
 
@@ -691,6 +704,7 @@ impl Client {
                 "cannot configure TLS on non-HTTPS endpoint",
             ));
         } else {
+            transport_security.validate_scheme(endpoint.uri().scheme_str())?;
             endpoint
         };
         let mut endpoint = endpoint.origin(origin).concurrency_limit(100);
@@ -765,6 +779,7 @@ mod tests {
             universe_domain,
             None,
             None,
+            TransportSecurity::Optional,
         )
         .await?;
 
@@ -805,7 +820,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_new_with_instrumentation() {
-        let config = crate::options::ClientConfig::default();
+        let mut config = crate::options::ClientConfig::default();
+        config.cred = Some(google_cloud_auth::credentials::anonymous::Builder::new().build());
         static TEST_INFO: InstrumentationClientInfo = InstrumentationClientInfo {
             service_name: "test-service",
             client_version: "1.0.0",
@@ -828,6 +844,7 @@ mod tests {
             DEFAULT_UNIVERSE_DOMAIN,
             None,
             Some(custom_tls),
+            TransportSecurity::Required,
         )
         .await?;
         assert_eq!(
@@ -846,6 +863,7 @@ mod tests {
             DEFAULT_UNIVERSE_DOMAIN,
             None,
             Some(custom_tls),
+            TransportSecurity::Optional,
         )
         .await;
         assert!(
@@ -862,6 +880,7 @@ mod tests {
             DEFAULT_UNIVERSE_DOMAIN,
             None,
             None,
+            TransportSecurity::Optional,
         )
         .await?;
         assert_eq!(endpoint.uri().to_string(), "http://localhost:15000/");
@@ -897,5 +916,56 @@ mod tests {
             err.is_transport(),
             "expected transport error when building client with plaintext endpoint and TLS extension: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    #[test_case("http://localhost:15000"; "http scheme")]
+    #[test_case("HTTP://localhost:15000"; "uppercase http scheme")]
+    #[test_case("localhost:15000"; "schemeless host port")]
+    async fn client_new_rejects_credentials_requiring_transport_security_on_plaintext(
+        plaintext_endpoint: &str,
+    ) {
+        let mut config = crate::options::ClientConfig::default();
+        config.endpoint = Some(plaintext_endpoint.to_string());
+        config.cred = Some(
+            google_cloud_auth::credentials::api_key_credentials::Builder::new("test-key").build(),
+        );
+
+        let error = Client::new(config, "https://language.googleapis.com")
+            .await
+            .expect_err("plaintext endpoint must reject credentials requiring transport security");
+        assert!(
+            error.is_transport(),
+            "expected transport error for plaintext endpoint `{plaintext_endpoint}`: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_new_rejects_default_mds_credentials_on_plaintext_without_mds_lookup()
+    -> TestResult {
+        let mut config = crate::options::ClientConfig::default();
+        config.endpoint = Some("http://localhost:15000".to_string());
+        config.cred = Some(google_cloud_auth::credentials::mds::Builder::default().build()?);
+
+        let error = Client::new(config, "https://language.googleapis.com")
+            .await
+            .expect_err("plaintext endpoint must reject MDS credentials before MDS lookup");
+        assert!(
+            error.is_transport(),
+            "expected fail-fast transport error before MDS lookup: {error:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_new_allows_credentials_requiring_transport_security_on_https() -> TestResult {
+        let mut config = crate::options::ClientConfig::default();
+        config.endpoint = Some("https://language.googleapis.com".to_string());
+        config.cred = Some(
+            google_cloud_auth::credentials::api_key_credentials::Builder::new("test-key").build(),
+        );
+
+        let _client = Client::new(config, "https://language.googleapis.com").await?;
+        Ok(())
     }
 }

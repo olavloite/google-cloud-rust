@@ -471,6 +471,10 @@ mod tests {
             async fn universe_domain(&self) -> Option<String> {
                 self.0.clone()
             }
+
+            fn requires_transport_security(&self) -> bool {
+                false
+            }
         }
 
         let mut config = ClientConfig::default();

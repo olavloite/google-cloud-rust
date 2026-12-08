@@ -69,6 +69,9 @@ pub(crate) mod headers;
 #[cfg(any(feature = "_internal-http-client", feature = "_internal-grpc-client"))]
 pub(crate) mod host;
 
+#[cfg(any(feature = "_internal-http-client", feature = "_internal-grpc-client"))]
+pub(crate) mod transport_security;
+
 #[cfg(feature = "_internal-common")]
 pub(crate) mod universe_domain;
 
