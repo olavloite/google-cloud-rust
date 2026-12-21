@@ -28,7 +28,7 @@ mockall::mock! {
     impl CredentialsProvider for Credentials {
         async fn headers(&self, extensions: Extensions) -> AuthResult<CacheableResource<HeaderMap>>;
         async fn universe_domain(&self) -> Option<String>;
-        fn requires_transport_security(&self) -> bool;
+        fn requires_secure_transport(&self) -> bool;
     }
 }
 
@@ -36,8 +36,7 @@ mockall::mock! {
 pub fn plaintext_mock_credentials() -> MockCredentials {
     let mut mock = MockCredentials::new();
     // Explicitly opt into plaintext transport for local echo server tests.
-    mock.expect_requires_transport_security()
-        .returning(|| false);
+    mock.expect_requires_secure_transport().returning(|| false);
     mock
 }
 

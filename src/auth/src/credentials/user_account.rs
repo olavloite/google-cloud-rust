@@ -98,6 +98,7 @@ use crate::credentials::dynamic::{AccessTokenCredentialsProvider, CredentialsPro
 use crate::credentials::{AccessToken, AccessTokenCredentials, CacheableResource, Credentials};
 use crate::errors::{self, CredentialsError};
 use crate::headers_util::AuthHeadersBuilder;
+use crate::http_client::client;
 use crate::retry::Builder as RetryTokenProviderBuilder;
 use crate::token::{CachedTokenProvider, Token, TokenProvider};
 use crate::token_cache::TokenCache;
@@ -107,7 +108,7 @@ use google_cloud_gax::retry_policy::RetryPolicyArg;
 use google_cloud_gax::retry_throttler::RetryThrottlerArg;
 use http::header::CONTENT_TYPE;
 use http::{Extensions, HeaderMap, HeaderValue};
-use reqwest::{Client, Method};
+use reqwest::Method;
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::time::{Duration, Instant};
@@ -453,7 +454,7 @@ impl UserTokenProvider {
 #[async_trait::async_trait]
 impl TokenProvider for UserTokenProvider {
     async fn token(&self) -> Result<Token> {
-        let client = Client::new();
+        let client = client().map_err(|e| errors::from_http_error(e, MSG))?;
 
         // Make the request
         let req = Oauth2RefreshRequest {
@@ -1458,7 +1459,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requires_transport_security_is_true() -> TestResult {
+    async fn requires_secure_transport_is_true() -> TestResult {
         let authorized_user = serde_json::json!({
             "client_id": "test-client-id",
             "client_secret": "test-client-secret",
@@ -1467,7 +1468,7 @@ mod tests {
         });
 
         let credentials = Builder::new(authorized_user).build()?;
-        assert!(credentials.requires_transport_security());
+        assert!(credentials.requires_secure_transport());
         Ok(())
     }
 }

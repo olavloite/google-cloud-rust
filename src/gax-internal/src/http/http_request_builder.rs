@@ -472,7 +472,7 @@ mod tests {
                 self.0.clone()
             }
 
-            fn requires_transport_security(&self) -> bool {
+            fn requires_secure_transport(&self) -> bool {
                 false
             }
         }
