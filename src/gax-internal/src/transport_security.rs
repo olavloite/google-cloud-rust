@@ -31,7 +31,7 @@ pub(crate) enum TransportSecurity {
 
 impl TransportSecurity {
     pub(crate) fn from_credentials(credentials: &Credentials) -> Self {
-        if credentials.requires_transport_security() {
+        if credentials.requires_secure_transport() {
             return Self::Required;
         }
         Self::Optional

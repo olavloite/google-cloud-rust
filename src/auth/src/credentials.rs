@@ -219,10 +219,11 @@ impl Credentials {
     /// Credentials that attach authentication material (such as OAuth 2.0
     /// bearer tokens or API keys) return `true` so client transports can refuse
     /// to send them over plaintext connections. Credentials that do not attach
-    /// authentication headers (such as [`anonymous`] credentials) return
+    /// authentication headers (such as [`anonymous`] credentials), or custom
+    /// [`CredentialsProvider`] implementations that explicitly opt out, return
     /// `false`.
-    pub fn requires_transport_security(&self) -> bool {
-        self.inner.requires_transport_security()
+    pub fn requires_secure_transport(&self) -> bool {
+        self.inner.requires_secure_transport()
     }
 }
 
@@ -279,8 +280,8 @@ impl CredentialsProvider for AccessTokenCredentials {
         self.inner.try_universe_domain().await
     }
 
-    fn requires_transport_security(&self) -> bool {
-        self.inner.requires_transport_security()
+    fn requires_secure_transport(&self) -> bool {
+        self.inner.requires_secure_transport()
     }
 }
 
@@ -433,7 +434,15 @@ pub trait CredentialsProvider: std::fmt::Debug {
     /// providers do not inadvertently transmit tokens over plaintext
     /// connections. Providers that never attach authentication headers (such as
     /// [`anonymous`] credentials) may override this to return `false`.
-    fn requires_transport_security(&self) -> bool {
+    ///
+    /// Callers that intentionally send credentials over plaintext (for example,
+    /// to a trusted local TLS-terminating proxy) can wrap an existing
+    /// [`Credentials`] value in a custom `CredentialsProvider` that delegates
+    /// [`Self::headers`] and [`Self::try_universe_domain`] and returns `false`
+    /// here. Scope that wrapper to clients targeting the trusted endpoint so
+    /// credentials are not inadvertently reused over untrusted plaintext
+    /// connections.
+    fn requires_secure_transport(&self) -> bool {
         true
     }
 }
@@ -486,7 +495,7 @@ pub(crate) mod dynamic {
         /// The default implementation returns `true` (fail-closed). Built-in
         /// credential types that never emit authentication headers (such as
         /// anonymous credentials) override this to return `false`.
-        fn requires_transport_security(&self) -> bool {
+        fn requires_secure_transport(&self) -> bool {
             true
         }
     }
@@ -503,8 +512,8 @@ pub(crate) mod dynamic {
         async fn try_universe_domain(&self) -> Result<Option<String>> {
             T::try_universe_domain(self).await
         }
-        fn requires_transport_security(&self) -> bool {
-            T::requires_transport_security(self)
+        fn requires_secure_transport(&self) -> bool {
+            T::requires_secure_transport(self)
         }
     }
 
@@ -1066,7 +1075,7 @@ pub mod testing {
             Ok(None)
         }
 
-        fn requires_transport_security(&self) -> bool {
+        fn requires_secure_transport(&self) -> bool {
             // Always returns an error in `headers()` and never emits auth headers.
             false
         }
@@ -1086,8 +1095,8 @@ pub(crate) mod tests {
     use google_cloud_gax::retry_throttler::RetryThrottler;
     use mockall::mock;
     use reqwest::header::AUTHORIZATION;
-    use rsa::BigUint;
-    use rsa::RsaPrivateKey;
+    use rsa::BoxedUint;
+    use rsa::PrivateKey;
     use rsa::pkcs8::{EncodePrivateKey, LineEnding};
     use scoped_env::ScopedEnv;
     use std::error::Error;
@@ -1149,6 +1158,7 @@ pub(crate) mod tests {
         impl crate::credentials::CredentialsProvider for Credentials {
             async fn headers(&self, extensions: http::Extensions) -> std::result::Result<crate::credentials::CacheableResource<http::HeaderMap>, crate::errors::CredentialsError>;
             async fn universe_domain(&self) -> Option<String>;
+            fn requires_secure_transport(&self) -> bool;
         }
 
         impl crate::credentials::AccessTokenCredentialsProvider for Credentials {
@@ -1242,18 +1252,18 @@ pub(crate) mod tests {
         }
     }
 
-    pub static RSA_PRIVATE_KEY: LazyLock<RsaPrivateKey> = LazyLock::new(|| {
+    pub static RSA_PRIVATE_KEY: LazyLock<PrivateKey> = LazyLock::new(|| {
         let p_str: &str = "141367881524527794394893355677826002829869068195396267579403819572502936761383874443619453704612633353803671595972343528718438130450055151198231345212263093247511629886734453413988207866331439612464122904648042654465604881130663408340669956544709445155137282157402427763452856646879397237752891502149781819597";
         let q_str: &str = "179395413952110013801471600075409598322058038890563483332288896635704255883613060744402506322679437982046475766067250097809676406576067239936945362857700460740092421061356861438909617220234758121022105150630083703531219941303688818533566528599328339894969707615478438750812672509434761181735933851075292740309";
         let e_str: &str = "65537";
 
-        let p = BigUint::parse_bytes(p_str.as_bytes(), 10).expect("Failed to parse prime P");
-        let q = BigUint::parse_bytes(q_str.as_bytes(), 10).expect("Failed to parse prime Q");
+        let p = BoxedUint::from_str_radix_vartime(p_str, 10).expect("Failed to parse prime P");
+        let q = BoxedUint::from_str_radix_vartime(q_str, 10).expect("Failed to parse prime Q");
         let public_exponent =
-            BigUint::parse_bytes(e_str.as_bytes(), 10).expect("Failed to parse public exponent");
+            BoxedUint::from_str_radix_vartime(e_str, 10).expect("Failed to parse public exponent");
 
-        RsaPrivateKey::from_primes(vec![p, q], public_exponent)
-            .expect("Failed to create RsaPrivateKey from primes")
+        PrivateKey::from_primes(vec![p, q], public_exponent)
+            .expect("Failed to create PrivateKey from primes")
     });
 
     #[cfg(any(feature = "idtoken", feature = "gdch"))]
@@ -1773,8 +1783,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn requires_transport_security_defaults_and_overrides() -> TestResult {
+    #[test]
+    fn requires_secure_transport_defaults_to_true() {
         #[derive(Debug)]
         struct DefaultProvider;
 
@@ -1787,50 +1797,37 @@ pub(crate) mod tests {
             }
         }
 
-        impl AccessTokenCredentialsProvider for DefaultProvider {
-            async fn access_token(&self) -> Result<AccessToken> {
-                unreachable!()
-            }
-        }
+        assert!(Credentials::from(DefaultProvider).requires_secure_transport());
+        assert!(!super::testing::error_credentials(false).requires_secure_transport());
+        assert!(!super::testing::error_credentials(true).requires_secure_transport());
+    }
 
-        #[derive(Debug)]
-        struct PlaintextOptOutProvider;
-
-        impl CredentialsProvider for PlaintextOptOutProvider {
-            async fn headers(
-                &self,
-                _extensions: Extensions,
-            ) -> Result<CacheableResource<HeaderMap>> {
-                unreachable!()
-            }
-
-            fn requires_transport_security(&self) -> bool {
-                false
-            }
-        }
-
-        impl AccessTokenCredentialsProvider for PlaintextOptOutProvider {
-            async fn access_token(&self) -> Result<AccessToken> {
-                unreachable!()
-            }
-        }
-
-        assert!(Credentials::from(DefaultProvider).requires_transport_security());
-        assert!(!Credentials::from(PlaintextOptOutProvider).requires_transport_security());
-
-        let default_access_token_credentials = AccessTokenCredentials::from(DefaultProvider);
-        assert!(default_access_token_credentials.requires_transport_security());
-        assert!(Credentials::from(default_access_token_credentials).requires_transport_security());
-
-        let plaintext_access_token_credentials =
-            AccessTokenCredentials::from(PlaintextOptOutProvider);
-        assert!(!plaintext_access_token_credentials.requires_transport_security());
-        assert!(
-            !Credentials::from(plaintext_access_token_credentials).requires_transport_security()
+    #[test_case(true; "requires secure transport")]
+    #[test_case(false; "does not require secure transport")]
+    fn requires_secure_transport_delegates_through_wrappers(expected: bool) {
+        let mut credentials_mock = MockCredentials::new();
+        credentials_mock
+            .expect_requires_secure_transport()
+            .once()
+            .return_const(expected);
+        assert_eq!(
+            Credentials::from(credentials_mock).requires_secure_transport(),
+            expected
         );
 
-        assert!(!super::testing::error_credentials(false).requires_transport_security());
-        assert!(!super::testing::error_credentials(true).requires_transport_security());
-        Ok(())
+        let mut access_token_mock = MockCredentials::new();
+        access_token_mock
+            .expect_requires_secure_transport()
+            .times(2)
+            .return_const(expected);
+        let access_token_credentials = AccessTokenCredentials::from(access_token_mock);
+        assert_eq!(
+            access_token_credentials.requires_secure_transport(),
+            expected
+        );
+        assert_eq!(
+            Credentials::from(access_token_credentials).requires_secure_transport(),
+            expected
+        );
     }
 }

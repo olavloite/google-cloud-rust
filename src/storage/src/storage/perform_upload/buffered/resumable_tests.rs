@@ -1002,8 +1002,7 @@ async fn query_credentials_error(retryable: bool, expected_query_attempts: usize
     let mut seq = mockall::Sequence::new();
     let mut mock = MockCredentials::new();
     // Explicitly allow plaintext against the local httptest server.
-    mock.expect_requires_transport_security()
-        .returning(|| false);
+    mock.expect_requires_secure_transport().returning(|| false);
     mock.expect_universe_domain().returning(|| None);
     mock.expect_headers()
         .times(2)
@@ -1107,8 +1106,7 @@ async fn invalid_location_header_is_rejected_before_upload() -> Result {
 
     let mut mock = MockCredentials::new();
     // Explicitly allow plaintext against the local httptest server.
-    mock.expect_requires_transport_security()
-        .returning(|| false);
+    mock.expect_requires_secure_transport().returning(|| false);
     mock.expect_universe_domain().returning(|| None);
     // Credentials should only be fetched for the start request, not for a follow-up PUT.
     mock.expect_headers().times(1).returning(|_| {

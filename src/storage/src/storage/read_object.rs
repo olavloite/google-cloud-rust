@@ -706,7 +706,7 @@ mod tests {
                 google_cloud_gax::error::CredentialsError,
             >;
             async fn universe_domain(&self) -> Option<String>;
-            fn requires_transport_security(&self) -> bool;
+            fn requires_secure_transport(&self) -> bool;
         }
     }
 
@@ -1226,8 +1226,7 @@ mod tests {
 
         let mut mock = MockCredentials::new();
         // Explicitly allow plaintext against the local httptest server.
-        mock.expect_requires_transport_security()
-            .returning(|| false);
+        mock.expect_requires_secure_transport().returning(|| false);
         mock.expect_headers().returning(|_exts: http::Extensions| {
             let mut map = http::HeaderMap::new();
             map.insert(

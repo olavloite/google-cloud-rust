@@ -93,14 +93,13 @@ impl ReqwestClient {
         if let Ok(parsed) = Url::parse(endpoint_to_check) {
             transport_security.validate_scheme(Some(parsed.scheme()))?;
         }
-        let mut builder = ::reqwest::Client::builder();
+        let mut builder = client_builder();
         // Force http1 as http2 with not currently supported.
         // TODO(#4298): Remove after adding HTTP2 support.
         builder = builder.http1_only();
         if config.disable_automatic_decompression {
             builder = builder.no_gzip().no_brotli().no_deflate().no_zstd();
         }
-        builder = builder.redirect(::reqwest::redirect::Policy::none());
         if let Some(timeout) = config.connect_timeout {
             builder = builder.connect_timeout(timeout);
         }
@@ -644,6 +643,16 @@ impl ReqwestClient {
     }
 }
 
+/// Creates a [`reqwest::ClientBuilder`] with HTTP redirects disabled.
+///
+/// Client libraries that need a custom HTTP client (for example, to query the
+/// Compute Engine Metadata Service) should construct it via this helper rather
+/// than calling `Client::builder()` directly so redirects remain disabled by
+/// default.
+pub fn client_builder() -> reqwest::ClientBuilder {
+    ::reqwest::Client::builder().redirect(::reqwest::redirect::Policy::none())
+}
+
 pub fn map_send_error(err: ::reqwest::Error) -> Error {
     if as_inner::<hyper::Error, _>(&err).is_some_and(|e| e.is_user()) {
         return Error::ser(err);
@@ -809,7 +818,7 @@ mod tests {
         impl CredentialsProvider for Credentials {
             async fn headers(&self, extensions: Extensions) -> AuthResult<CacheableResource<HeaderMap>>;
             async fn universe_domain(&self) -> Option<String>;
-            fn requires_transport_security(&self) -> bool;
+            fn requires_secure_transport(&self) -> bool;
         }
     }
 
@@ -989,6 +998,35 @@ mod tests {
         assert_eq!(info.default_host, "test.googleapis.com");
     }
 
+    #[test_case(Some("true"), true, Some(false), false; "override false wins over env and config")]
+    #[test_case(None, false, Some(true), true; "override true wins over unset env and config")]
+    #[test_case(Some("false"), false, Some(true), true; "override true wins over false env")]
+    #[test_case(None, true, None, true; "no override uses config")]
+    #[test_case(Some("true"), false, None, true; "no override uses env")]
+    #[test_case(None, false, None, false; "no override default")]
+    #[serial]
+    #[tokio::test]
+    async fn reqwest_client_tracing_override(
+        env: Option<&str>,
+        tracing: bool,
+        tracing_override: Option<bool>,
+        want: bool,
+    ) -> anyhow::Result<()> {
+        let _env = match env {
+            None => ScopedEnv::remove(crate::options::LOGGING_VAR),
+            Some(v) => ScopedEnv::set(crate::options::LOGGING_VAR, v),
+        };
+        let mut config = ClientConfig::default();
+        config.cred = Some(Anonymous::new().build());
+        config.tracing = tracing;
+        if let Some(v) = tracing_override {
+            config.extensions.insert(crate::options::TracingOverride(v));
+        }
+        let client = ReqwestClient::new(config, "https://test.googleapis.com").await?;
+        assert_eq!(client._tracing_enabled, want, "{client:?}");
+        Ok(())
+    }
+
     #[test_case(None, "test.googleapis.com"; "default")]
     #[test_case(Some("http://www.googleapis.com"), "test.googleapis.com"; "global")]
     #[test_case(Some("http://private.googleapis.com"), "test.googleapis.com"; "VPC-SC private")]
@@ -1063,7 +1101,7 @@ mod tests {
         config.endpoint = endpoint_override.map(String::from);
 
         let mut cred = MockCredentials::new();
-        cred.expect_requires_transport_security().returning(|| true);
+        cred.expect_requires_secure_transport().returning(|| true);
         cred.expect_universe_domain()
             .returning(move || Some(universe_domain.to_string()));
         config.cred = Some(cred.into());
@@ -1080,7 +1118,7 @@ mod tests {
         let mut config = ClientConfig::default();
         config.universe_domain = Some("custom.com".to_string());
         let mut cred = MockCredentials::new();
-        cred.expect_requires_transport_security().returning(|| true);
+        cred.expect_requires_secure_transport().returning(|| true);
         cred.expect_universe_domain()
             .returning(|| Some("googleapis.com".to_string()));
         config.cred = Some(cred.into());
@@ -1396,8 +1434,7 @@ mod tests {
 
         let mut cred = MockCredentials::new();
         // Explicitly allow plaintext against the local httptest server used to verify redirect stripping.
-        cred.expect_requires_transport_security()
-            .returning(|| false);
+        cred.expect_requires_secure_transport().returning(|| false);
         cred.expect_universe_domain().returning(|| None);
         cred.expect_headers().returning(|_| {
             let mut headers = HeaderMap::new();
@@ -1542,6 +1579,37 @@ mod tests {
             .send(RequestOptions::default(), AttemptInfo::new(0))
             .await?;
         assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            response.headers().get("location"),
+            Some(&HeaderValue::from_str(&trap_url)?)
+        );
+        Ok(())
+    }
+
+    #[test_case(301; "moved permanently")]
+    #[test_case(302; "found")]
+    #[test_case(303; "see other")]
+    #[test_case(307; "temporary redirect")]
+    #[test_case(308; "permanent redirect")]
+    #[tokio::test]
+    async fn client_builder_does_not_follow_redirects(status: u16) -> anyhow::Result<()> {
+        let origin = Server::run();
+        let trap = Server::run();
+        let trap_url = trap.url_str("/steal");
+        trap.expect(
+            Expectation::matching(any())
+                .times(0)
+                .respond_with(status_code(200)),
+        );
+        origin.expect(
+            Expectation::matching(request::method_path("GET", "/start"))
+                .times(1)
+                .respond_with(status_code(status).append_header("Location", trap_url.as_str())),
+        );
+
+        let client = client_builder().build()?;
+        let response = client.get(origin.url_str("/start")).send().await?;
+        assert_eq!(response.status().as_u16(), status);
         assert_eq!(
             response.headers().get("location"),
             Some(&HeaderValue::from_str(&trap_url)?)
